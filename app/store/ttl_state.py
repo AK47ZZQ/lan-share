@@ -40,6 +40,10 @@ SCOPE_ZIP_TICKET = "zip_ticket"     # key=票据 token，value=zip 相对路径
 SCOPE_ZIP_SLOT = "zip_slot"         # key=username，value="1"（在途打包占位）
 SCOPE_SHARE_TICKET = "share_ticket"  # key=票据，value=分享 token
 SCOPE_SHARE_AUDIT = "share_audit"   # key=票据，一次性审计位
+# 投递链接（v4.x）：key=URL token，value=JSON（别名/额度/有效期）。
+# 之所以放这里而不开新表：它的生命周期就是 TTL 语义（到期即失效），
+# 没有跨链接的查询需求，用量统计靠扫盘而不靠计数器（见 app/api/drop.py）。
+SCOPE_DROP_LINK = "drop_link"
 
 
 def put(scope: str, key: str, value: str, ttl_seconds: float,

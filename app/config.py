@@ -66,6 +66,11 @@ API_RATE_LIMIT = 120              # /api/* 每分钟每 IP（交互类：浏览/
 # （require_user）+ 受配额/分片会话双上限约束，与交互桶隔离是正确切法：
 # 备份不再挤掉浏览，浏览器刷列表也挤不掉备份。chunk 仍按块单独豁免（见 asgi）。
 UPLOAD_RATE_LIMIT = 600           # /api/upload*（init/state/finish/直传）每分钟每 IP
+# /api/drop/*（免登录投递口）每分钟每个**链接**。
+# 比登录上传收得紧：这个桶背后没有任何账号做背书，唯一护栏就是这条阈值。
+# 按链接分账而不是按 IP —— 公网入口下 client_ip 恒为 127.0.0.1，
+# 按 IP 分桶会让任意一个人的洪泛卡死全部朋友的链接。
+DROP_RATE_LIMIT = 60
 LOGIN_RATE_LIMIT = 10             # /api/login 每分钟每 IP
 SHARE_RATE_LIMIT = 30             # 分享取件 每分钟每 IP
 LOGIN_MAX_FAILS = 5               # 连续失败次数

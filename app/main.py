@@ -37,12 +37,13 @@ from app.api import local_config                       # 桌面端本机配置�
 from app.api import local_backup                       # 桌面端备份（选目录/立即备份）
 from app.api import todos                              # 效率舱·待办（v1.1 M1）
 from app.api import pomodoros                          # 效率舱·番茄钟（v1.2 M2）
+from app.api import drop                                # 免登录投递链接（feat/drop-links）
 
 for _mod in (admin, appver, auth, totp, profile, account, devices, files,
              uploads, trash, previews, share,
              webdav, system, notify, healthreport, photos, albums, qr, notes,
              local_config, local_backup, console, feedback, feedback_inbox, events,
-             todos, pomodoros):
+             todos, pomodoros, drop):
     app.include_router(_mod.router)
 backup_svc.ensure_scheduled()   # B5：进程内每日备份兜底（外部计划任务失效时的第二道防线）
 metrics_svc.ensure_scheduled()  # B5：磁盘水位 watchdog 接线（值守发现遗漏，终审未覆盖注册面）
@@ -136,6 +137,18 @@ async def login_page():
 
 @app.get("/s/{token}", response_class=HTMLResponse)
 async def share_page(token: str):
+    return spa_index()
+
+
+@app.get("/drop/{token}", response_class=HTMLResponse)
+async def drop_page(token: str):
+    """免登录投递页。
+
+    与 /s/{token} 同等：**页面本身不需要会话**——链接里的 token 就是凭据，
+    真正的授权发生在 /api/drop/{token}/upload 上。
+    不加这条路由的话，请求会落到下面的 spa_fallback，被未登录守卫 307 到
+    /login，朋友点开链接先看到登录框，功能等于废掉。
+    """
     return spa_index()
 
 

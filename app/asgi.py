@@ -15,7 +15,8 @@ import re
 import time
 
 from app.config import (API_RATE_LIMIT, API_RATE_LIMIT_PUB, AUTHCHECK_RATE_LIMIT,
-                        DAV_RATE_LIMIT, DAV_RATE_LIMIT_PUB, FEEDBACK_MAX_ATTACHMENT_MB,
+                        DAV_RATE_LIMIT, DAV_RATE_LIMIT_PUB, DROP_RATE_LIMIT,
+                        FEEDBACK_MAX_ATTACHMENT_MB,
                         LOGIN_RATE_LIMIT, LOGIN_RATE_LIMIT_PUB, MAX_CHUNK_SIZE,
                         MAX_UPLOAD_SIZE, MEDIA_RATE_LIMIT, MEDIA_RATE_LIMIT_PUB,
                         SHARE_RATE_LIMIT, UPLOAD_RATE_LIMIT)
@@ -110,9 +111,17 @@ async def security_middleware(request: Request, call_next):
     #（此前按 /api/upload 前缀整条豁免，init 被未认证灌 20GB body 在鉴权前
     # 全量缓冲——FastAPI 先读 body 后做依赖鉴权，单请求即 OOM）
     if request.method in ("POST", "PUT", "PATCH") and not path.startswith("/dav"):
+        # 投递口（免登录直传）必须登记进来，否则一个几 MB 的文件就会被下面
+        # 那条 1MB 的「小 JSON」闸打成 413 Payload too large（2026-11-27 实测：
+        # 用户传一本 epub 直接失败）。
+        # 形状判定必须精确：前缀匹配会放行 `/api/drop/x/upload/../../feedback`
+        # 这类归一化后落到别处的请求——与下面 chunk 那段同一个洞。
+        _drop_upload = (posixpath.normpath(path) == path and ".." not in path
+                        and re.fullmatch(r"/api/drop/[^/]+/upload", path) is not None)
         big_body = (path == "/api/upload"
                     or path.startswith("/api/upload/chunk/")
-                    or path == "/api/feedback")   # B6：反馈附件 multipart（端点内
+                    or path == "/api/feedback"   # B6：反馈附件 multipart（端点内
+                    or _drop_upload)
         # 有 FEEDBACK_MAX_ATTACHMENT_MB 单件校验 + 登录态 + 每日 20 条限速防刷；
         # 不豁免则 >1MB 真实截图被 413，原 12MB 上限从未真正生效——other·0069 深因）
         # 头像端点专用限额（review P1-1）：不能整条豁免——FastAPI 先收 body 后
@@ -151,6 +160,7 @@ async def security_middleware(request: Request, call_next):
             #
             # 修法：先 normpath 再 fullmatch 单段形状；归一化后与原串不一致的
             # （含 `..`、`//` 之类）一律不放行。
+            #
             # 名字别叫 _norm：同一函数上方已有一个内部函数 _norm（Host 归一化），
             # 复用会让 mypy 把这里的 str 赋值报成「赋给 Callable」（2026-11-19 门禁）。
             _norm_path = posixpath.normpath(path)
@@ -213,6 +223,12 @@ async def security_middleware(request: Request, call_next):
         # 公网侧全体共享一个 IP 桶，阈值放大防单人刷满卡死全家（R1-P2-3）
         limit = LOGIN_RATE_LIMIT_PUB if is_public_entry(request) else LOGIN_RATE_LIMIT
         bucket = "login@pub" if is_public_entry(request) else "login"
+    elif path.startswith("/api/drop/"):
+        # 投递口桶（免登录）：按 token 分账，公网下 IP 恒为 127.0.0.1 分不开人。
+        # token 段缺失（如 /api/drop/）落到 "root" 桶，一并受限。
+        _seg = path.split("/")
+        _tok = _seg[3] if len(_seg) > 3 and _seg[3] else "root"
+        limit, bucket = DROP_RATE_LIMIT, f"drop:{_tok}"
     elif path.startswith("/api/upload/chunk/"):
         limit, bucket = 0, None  # 分块上传按块数计频，不受常规限速（仍有会话认证保护）
     elif path == "/api/upload" or path.startswith("/api/upload/"):
