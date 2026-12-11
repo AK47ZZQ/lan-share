@@ -1174,15 +1174,17 @@ function certText(days) {
 }
 
 // ── 交互 ───────────────────────────────────────────────────
-document.querySelectorAll('[data-restart]').forEach(el => {
-  el.onclick = () => post({ action: 'restartService', index: +el.dataset.restart });
-});
-
-document.querySelectorAll('[data-copy]').forEach(el => {
-  el.onclick = () => {
-    const which = el.dataset.copy;
-    post({ action: 'copy', which });
-  };
+// ⚠️ 服务行是「每次状态推送 innerHTML='' 重建」的（见 render()），
+// 一次性 querySelectorAll + onclick 只绑到第一代按钮上，4 秒后新一轮
+// 状态一到整排按钮就是新的、且没有任何处理器 —— 点「重启」完全没反应，
+// 控制台也不报错。必须用事件委托，挂在 document 上不受重建影响。
+document.addEventListener('click', (e) => {
+  const t = e.target;
+  if (!t || !t.closest) return;
+  const rb = t.closest('[data-restart]');
+  if (rb) { post({ action: 'restartService', index: +rb.dataset.restart }); return; }
+  const cp = t.closest('[data-copy]');
+  if (cp) { post({ action: 'copy', which: cp.dataset.copy }); return; }
 });
 
 document.getElementById('lantoggle').onclick = () =>

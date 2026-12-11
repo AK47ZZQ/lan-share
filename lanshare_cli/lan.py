@@ -692,6 +692,17 @@ def _restart_service(service_name: str, *, dry_run: bool = False) -> tuple[bool,
 
     import subprocess
 
+    # stop / start 分两条命令，各用 cmdlet 自己的等待语义。
+    #
+    # ⚠️ 别换成「$s.Stop(); $s.WaitForStatus(Stopped, 45s)」那套 .NET 调用。
+    # 2026-12-11 实测：Caddy 挂着 keep-alive 长连接时（frpc 在转发、面板每 4 秒
+    # 探一次 healthz），WaitForStatus 一路等到超时；同一时刻 Stop-Service 却能
+    # 正常结束 —— cmdlet 走的是 SCM 那套请求/等待，行为跟直接调 .NET 不一样。
+    # C# 托盘里用 WaitForStatus 没问题，那是提权进程且时序不同，别照搬过来。
+    #
+    # 这条命令本身没问题：实测 stop→start 都能成功，之前「点关闭局域网失败」
+    # 的真正原因在 disable_lan 末尾的验证探测太早（Caddy 服务 Running 之后
+    # listener 还要一两秒才起来），已在那里修掉。
     for verb in ("stop", "start"):
         try:
             proc = subprocess.run(
@@ -699,7 +710,7 @@ def _restart_service(service_name: str, *, dry_run: bool = False) -> tuple[bool,
                  f"$ErrorActionPreference='Stop'; {verb.title()}-Service -Name '{service_name}' "
                  f"-ErrorAction Stop"],
                 capture_output=True,
-                timeout=90,
+                timeout=120,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             return False, f"{verb} 服务失败：{exc}"
@@ -1282,7 +1293,10 @@ def disable_lan(info: InstallInfo, *, dry_run: bool = False) -> ActionReport:
         report.success = True
         return report
 
-    time.sleep(1.0)
+    # Caddy 的服务状态变成 Running 只代表进程起来了，读配置、加载证书、
+    # 初始化 listener 还要一两秒（disable 时这段窗口尤其明显）。这里多等一会儿，
+    # 否则下一步的探测会打在「端口还没开」上，把「已经关好了」判成失败。
+    time.sleep(2.0)
 
     # 验证一：已经没有非回环地址在监听了（＝局域网真的断开）
     if network.listens_on_lan(info.web_port):
@@ -1310,7 +1324,9 @@ def disable_lan(info: InstallInfo, *, dry_run: bool = False) -> ActionReport:
     report.add("验证监听", True, "只监听回环地址")
 
     # 验证二：本机还能用（关掉局域网不该影响本机访问）
-    local_ok, local_msg, _ = probe_lan("127.0.0.1", info.web_port, windows=2)
+    # windows=6：Caddy 刚重启，listener 可能还没起来，多给几次机会。
+    # 原来是 2 次（约 3 秒），实测不够，会把「已经关好了」判成失败。
+    local_ok, local_msg, _ = probe_lan("127.0.0.1", info.web_port, windows=6)
     report.add("验证本机访问", local_ok, local_msg)
     if not local_ok:
         return report
