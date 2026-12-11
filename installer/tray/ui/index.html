@@ -1203,7 +1203,7 @@ document.getElementById('wansave').onclick = () => {
 document.getElementById('cfprobe').onclick = () => {
   var el = document.getElementById('cfhost');
   var v = (el && el.value || '').trim();
-  if (!v) { if (el) el.focus(); return; }
+  if (!v) { if (el) el.focus(); toast('先填要检测的域名，例如 https://lanshare.example.com'); return; }
   var hint = document.getElementById('cfhint');
   if (hint) { hint.textContent = ''; hint.className = 'hint'; }
   document.getElementById('cfsteps').innerHTML = '';
@@ -1253,7 +1253,7 @@ function renderCfProbe(res) {
 document.getElementById('wanattach').onclick = () => {
   var el = document.getElementById('wanhost');
   var v = (el && el.value || '').trim();
-  if (!v) { if (el) el.focus(); return; }
+  if (!v) { if (el) el.focus(); toast('先填隧道域名，比如 cn-bj.frp.one:35123'); return; }
   post({ action: 'wanAttach', host: v });
 };
 
