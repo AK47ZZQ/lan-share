@@ -13,7 +13,7 @@ const dgram = require('dgram');
 const net = require('net');
 
 const API_BASE = 'http://127.0.0.1'; // ApiPort 来自注册表
-const PUSH_INTERVAL_MS = 4000;       // 旧壳 Timer.Interval = 4000（WebPanel.cs OnLoad）
+const PUSH_INTERVAL_MS = 4000;       // 旧壳 Timer.Interval = 4000（WebPanel.cs OnLoad）；buildState 按它节流
 const QR_BACKOFF_MS = 30000;         // 二维码 30 秒退避
 
 // ── 注册表配置（HKLM\SOFTWARE\LANShare，与 InstallConfig.Load 同源） ──
@@ -126,7 +126,9 @@ function anyNonLoopbackListener(port) {
         const local = l.trim().split(/\s+/)[1] || '';
         // 回环不算：127.0.0.1 / ::1 / IPv4-mapped ::ffff:127.x
         if (/^127\./.test(local)) return false;
-        if (local === '::1' || local === '[::1]:') return false;
+        // netstat 的 IPv6 行形如 [::1]:8765 —— 只精确比 '::1' / '[::1]:'
+        // 会把回环听漏成「有非回环在听」，局域网明明关着却显示开着。
+        if (local === '::1' || local.startsWith('[::1]:')) return false;
         if (/^::ffff:127\./i.test(local)) return false;
         return /^0\.0\.0\.0:|^:::|^\[::\]:|^\d+\.\d+\.\d+\.\d+:/.test(local);
       });
@@ -258,7 +260,12 @@ async function buildState(force) {
           usedPct: pct,
           freeGb: free,
           // health 没给 total，按 free/(1-pct) 反推（页面要显示「共 N GB」）
-          totalGb: pct < 100 ? Math.round(free / (1 - pct / 100)) : null,
+          // health 直接给了 disk_total_gb 就用它（实测 238.4）；
+          // 老版本后端没这个字段时才按 free/(1-pct/100) 反推 —— 反推有舍入误差
+          // （58.9/0.2466 算出来 238.8），pct 逼近 100 时还会放大成天文数字。
+          totalGb: typeof health.disk_total_gb === 'number'
+            ? health.disk_total_gb
+            : (pct > 0 && pct < 99 ? Math.round(free / (1 - pct / 100)) : null),
         };
       }
       if (typeof health.cert_days_left === 'number') {
@@ -291,10 +298,8 @@ async function buildState(force) {
     }
 
     // 上一次结果只补「本地判断不出来」的字段（旧壳 _lastPayload 回填规则）。
-    // certTrusted 不再回填：现在 health.cert_days_left 能直接判断，
-    // 回填会把新算的值盖回上一帧的旧值。
-    // 上一次结果只补「本地判断不出来」的字段（旧壳 _lastPayload 回填规则）。
-    // certTrusted 不回填：health.cert_days_left 能直接判断，回填会盖回旧值。
+    // certTrusted 不回填：health.cert_days_left 能直接判断，回填会把新算的值
+    // 盖回上一帧的旧值。
     // wanUrl 同样不能回填：它每帧都从 /local/public-url 现取（见上面
     // p.wanUrl = cache.wanUrl），再拿上一帧覆盖就等于「一键接入 / 保存 / 清除
     // 成功后界面纹丝不动」——实测 2026-12-11 抓到的就是这个。
@@ -339,7 +344,9 @@ function startStateLoop(win, onState) {
   };
 
   tick(true);                                     // 首帧强制
-  setInterval(() => tick(false), 1000);            // 轮询，buildState 内部 5 秒节流
+  // 间隔取节流的一半：既保证节流窗口一开就有人推（不会因为几毫秒抖动被挡成
+  // 8 秒一次），也不像 1 秒那样每 4 秒白跑 3 次。
+  setInterval(() => tick(false), PUSH_INTERVAL_MS / 2);
   return { refresh: () => tick(true) };
 }
 

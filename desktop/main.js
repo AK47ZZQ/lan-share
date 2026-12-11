@@ -9,13 +9,25 @@ const state = require('./state');
 // 届时改成相对 process.resourcesPath（任务7 处理）。
 const PANEL_HTML = path.join(__dirname, '..', 'installer', 'tray', 'ui', 'index.html');
 
-// 单实例：托盘类应用开两个会互相抢托盘图标和服务探测
+// 旧壳是 WinForms 窗口，本来就没有菜单栏；Electron 默认带 File/Edit/View，
+// 全局去掉。放模块级而不是 createWindow 里 —— 这是应用级设置。
+Menu.setApplicationMenu(null);
+
+// 单实例：托盘类应用开两个会互相抢托盘图标和服务探测。
+// ⚠️ app.whenReady() 必须等拿到锁之后再注册（见文件末尾）：quit() 是异步的，
+// 先把 whenReady 挂上，第二个实例照样会建出窗口+托盘再退出 ——
+// 实测日志里能看到第二次 [tray] menu，用户看到的是托盘图标闪一下。
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
 } else {
+  // 已有实例被拉起（双击桌面图标/开始菜单）→ 把面板叫出来。
+  // 不处理的话用户点完毫无反应，以为程序没启动。
   app.on('second-instance', () => {
-    // TODO 任务5：已有实例被拉起时聚焦主窗口/面板
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
   });
 }
 
@@ -46,8 +58,6 @@ function createWindow() {
   win.once('ready-to-show', () => win.show());
   mainWindow = win;    // ipcMain 校验动作来源用
 
-  // 旧壳没有应用菜单栏（WinForms 窗口），Electron 默认会带 File/Edit/View，去掉
-  Menu.setApplicationMenu(null);
 
   // 导航护栏（复刻 WebPanel.cs:225）：只放行自己的 file:// 页面。
   // 桥上 25 个动作全是服务控制类，页面被换源等于交出控制权。
@@ -77,7 +87,9 @@ function createWindow() {
     const k = String(input.key || '').toLowerCase();
     const ctrl = input.control || input.meta;
     if (ctrl && (k === '+' || k === '-' || k === '=' || k === '0')) { e.preventDefault(); return; }
-    if (app.isPackaged && (k === 'f12' || (ctrl && input.shift && k === 'i'))) e.preventDefault();
+    // F12 / Ctrl+Shift+I 开发者工具、Ctrl+Shift+J 控制台、Ctrl+Shift+C 元素选择器：
+    // 旧壳 AreDevToolsEnabled=false，这几个口子打包后一个都不留。
+    if (app.isPackaged && (k === 'f12' || (ctrl && input.shift && (k === 'i' || k === 'j' || k === 'c')))) e.preventDefault();
   });
   win.webContents.on('context-menu', (e) => e.preventDefault());
 
@@ -96,6 +108,9 @@ function createWindow() {
       win.hide();
     }
   });
+  // 真被销毁（renderer 崩溃 / 退出流程）时清引用，别让 ipcMain 和
+  // second-instance 拿着一个 isDestroyed 的对象继续用。
+  win.on('closed', () => { if (mainWindow === win) mainWindow = null; });
 
   // 托盘（任务5+6）：9 项菜单 + Probe 状态机（状态行/tooltip 随健康探测变）
   // 先起循环再挂托盘：首帧回调可能早于 createTray 返回，用可变引用 + 判空兜底
@@ -109,6 +124,12 @@ function createWindow() {
   trayApi = createTray(() => win, {
     refreshState: (force) => loop.refresh(force),
     forceProbe: () => { if (probe) probe.force(); },
+    // 托盘「重启服务」复用面板那条链路。延迟读 actionsApi：
+    // 它在本函数末尾才赋值，而菜单回调是点击时才跑的，那时已经就绪。
+    restartServices: () => {
+      if (!actionsApi) { console.warn('[tray] 动作实例尚未就绪，重启请求被忽略'); return; }
+      return actionsApi.restartAll();
+    },
   });
   // 托盘状态机（probe.js）：/healthz 探测 + 退避，只在变化时更新托盘
   probe = startProbeLoop(state.loadConfig(), (st, label) => {
@@ -149,12 +170,18 @@ ipcMain.on('panel:action', (e, msg) => {
   actionsApi.handle(msg).catch((e) => console.error('[panel:action] 处理失败:', msg.action, e.message));
 });
 
-app.whenReady().then(createWindow);
+// ⚠️ 只在拿到单实例锁时才建窗口：没拿到锁的进程已经 quit() 了，
+// 这里再挂 whenReady 会让它短暂地建出窗口和托盘再退出。
+if (gotLock) app.whenReady().then(createWindow);
 
 // 退出标志：win.close 拦截用。app.quit() 会先发 before-quit，这里置位后
 // 窗口的 close 拦截放行，否则托盘「退出托盘」点了退不掉。
 app.on('before-quit', () => { app.isQuitting = true; });
 
+// 托盘应用的主 context 是托盘，不是窗口：窗口全没了（renderer 崩溃被销毁、
+// 或者将来有第二个窗口被关）也不该退出，否则托盘图标和探测循环一起消失，
+// 用户会以为程序崩了。真退出只有一条路：托盘菜单「退出托盘」→ app.quit()。
+// （旧壳 ApplicationContext 的主 context 是 TrayApp，语义等价）
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') app.quit();
+  console.log('[app] 所有窗口已关闭，托盘继续运行');
 });

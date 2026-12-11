@@ -13,7 +13,7 @@
  */
 
 const { shell, clipboard, dialog } = require('electron');
-const { execFile, spawn } = require('child_process');
+const { execFile, execFileSync, spawn } = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
@@ -286,7 +286,8 @@ function createActions(deps) {
     const mySeq = ++busySeq;
     busyMsg(true, hint);
 
-    Promise.resolve()
+    // 返回这条链：托盘菜单「重启服务」要等到真正结束才知道该怎么提示。
+    return Promise.resolve()
       .then(work)
       .catch((e) => '出错：' + (e && e.message ? e.message : String(e)))
       .then((msg) => {
@@ -325,8 +326,8 @@ function createActions(deps) {
   function restartOne(cfg, index) {
     const name = serviceName(cfg, index);
     const label = SERVICE_LABELS[index];
-    if (!name) return;
-    runBusy('正在重启 ' + label + '…', async () => {
+    if (!name) return Promise.resolve();
+    return runBusy('正在重启 ' + label + '…', async () => {
       const r = await scRun(['stop', name], 40000);
       if (r.denied) return `${label}：需要管理员权限，请以管理员身份运行托盘`;
       // 等 SCM 真正停下来（最多 20 秒），直接 start 会撞 "服务正在停止"
@@ -344,7 +345,7 @@ function createActions(deps) {
   // ── restartAll（WebPanel.cs:1538 → ServiceControl.Restart）──
   // 顺序不能反：数据库 → API → Web。反了会出现「端口在听、后端没起」的 502。
   function restartAll(cfg) {
-    runBusy('正在重启服务…', async () => {
+    return runBusy('正在重启服务…', async () => {
       const steps = [
         { name: cfg.prefix + '-postgresql', label: '数据库', port: cfg.pgPort },
         { name: cfg.prefix + '-api', label: 'API', port: cfg.apiPort },
@@ -431,7 +432,9 @@ function createActions(deps) {
 
   function openLogs(cfg) {
     const p = (cfg.logFolder || '').trim();
-    if (!p) return;
+    // 注册表缺 InstallFolder 时 logFolder 是空的：以前直接 return，
+    // 用户点下去像没反应。跟其它空值分支一样给句话。
+    if (!p) { toast('没读到日志目录（注册表 HKLM\\SOFTWARE\\LANShare 缺 InstallFolder）'); return; }
     try { if (!fs.existsSync(p)) fs.mkdirSync(p, { recursive: true }); } catch (e) { /* shell.openPath 会报 */ }
     shell.openPath(p).then((err) => { if (err) toast('打不开目录：' + err); });
   }
@@ -812,9 +815,40 @@ function createActions(deps) {
 
   // ── downloadUpdate（WebPanel.cs:2117）：只是「打开发布页」，不是自己下载 ──
   function downloadUpdate() {
-    if (!updateState.url) return;
-    if (!/^https:\/\//i.test(updateState.url)) return;   // 不该成为 Process.Start 的唯一防线
+    // 跟 applyUpdate 的空值提示保持一致：同一个「没有更新地址」的情况，
+    // 两个按钮一个说话一个不吭声，用户会以为按钮坏了。
+    if (!updateState.url) { toast('还没有查到更新，先点「检查更新」'); return; }
+    // 不该成为 Process.Start 的唯一防线，但这里也没理由静默
+    if (!/^https:\/\//i.test(updateState.url)) { toast('更新地址不是 https，已拒绝打开'); return; }
     shell.openExternal(updateState.url).catch((e) => console.warn('[actions] 打开下载页失败：' + e.message));
+  }
+
+  // 下载目录 ACL 收紧：去继承，只留 SYSTEM 和 Administrators 全权。
+  // 用 SID 而不是账户名 —— 中文/其它语言的 Windows 上 "Administrators" 是
+  // 「Administrators」还是「管理员」取决于系统语言，SID 永远不变。
+  function ensurePrivateACL(dir) {
+    try {
+      execFileSync('icacls',
+        [dir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F'],
+        { windowsHide: true, timeout: 10000 });
+    } catch (e) {
+      // 收紧失败不阻断更新（多半是 icacls 被安全软件拦了），但要留痕
+      console.warn('[actions] icacls 收紧下载目录失败：' + e.message);
+    }
+  }
+
+  // 更新目录堆垃圾：每次下载都建一个随机子目录，装完的不清会一直留着。
+  // 只删 7 天前的，正在看的那个肯定不会被误删。
+  function cleanOldUpdateRuns(root) {
+    try {
+      const now = Date.now();
+      for (const name of fs.readdirSync(root)) {
+        const fp = path.join(root, name);
+        try {
+          if (now - fs.statSync(fp).mtimeMs > 7 * 24 * 3600 * 1000) fs.rmSync(fp, { recursive: true, force: true });
+        } catch (e) { /* 单个失败不影响 */ }
+      }
+    } catch (e) { /* 目录还不存在就算了 */ }
   }
 
   // ── applyUpdate（WebPanel.cs:1911）：下载 → 校验 sha256 → 静默装 → 看护 ──
@@ -836,12 +870,31 @@ function createActions(deps) {
     // 版本号来自更新源清单，不能直接拼进文件路径：
     // 提权进程遇到 "..\..\" 会真的穿出临时目录（写任意 exe 到系统目录并执行）
     const ver = (wantVer || 'new').replace(/[^0-9A-Za-z._-]/g, '_');
-    const dir = path.join(require('os').tmpdir(), 'LANShareUpdate');
+
+    // 下载目录必须在「只有管理员能写」的地方。
+    // 原来用 os.tmpdir()（= %LOCALAPPDATA%\Temp），同用户任何进程都能写：
+    // 从 sha256 校验通过到 spawn 执行之间有个窗口，低权限进程可以把这个 exe
+    // 换掉 —— 而托盘 manifest 是 requireAdministrator，等于一条本地提权路径。
+    // %ProgramData%\LANShare 的 ACL 是 SYSTEM/Administrators 全权、Users 只读
+    // （更新标记 update-in-progress.txt 放这儿也是同一个理由，见 MARK_DIR）。
+    // 外面再套一层 mkdtemp 随机子目录：即便某台机器 ProgramData 继承了宽松 ACL，
+    // 攻击者也得先猜中这个 6 位随机后缀才谈得上替换。
+    const UPD_ROOT = path.join(process.env.ProgramData || 'C:\\ProgramData', 'LANShare', 'updates');
+    let dir;
+    try {
+      fs.mkdirSync(UPD_ROOT, { recursive: true });
+      ensurePrivateACL(UPD_ROOT);
+      cleanOldUpdateRuns(UPD_ROOT);
+      dir = fs.mkdtempSync(path.join(UPD_ROOT, 'run-'));
+    } catch (e) {
+      // 写不进去（非管理员 / ACL 异常）就退回临时目录，更新至少还能用，
+      // 但要在日志里说清降级了。
+      console.warn('[actions] ProgramData 下载目录不可用（' + e.message + '），退回临时目录，TOCTOU 风险升高');
+      dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'LANShareUpdate-'));
+    }
     const file = path.join(dir, 'LANShare-Setup-' + ver + '.exe');
 
     try {
-      fs.mkdirSync(dir, { recursive: true });
-      try { fs.unlinkSync(file); } catch (e) { /* 没有就算了 */ }
       await downloadTo(wantUrl, file);
       const st = fs.statSync(file);
       if (!st.size) throw new Error('文件是空的');
@@ -1025,7 +1078,13 @@ function createActions(deps) {
     }
   }
 
-  return { handle, isBusy: () => busy };
+  return {
+    handle,
+    isBusy: () => busy,
+    // 托盘菜单「重启服务」复用这条链路（sc stop/start + 等真 STOPPED + 等端口），
+    // 不再走 net stop && powershell UAC 那一套。
+    restartAll: () => state.loadConfig().then((cfg) => restartAll(cfg)),
+  };
 }
 
 module.exports = { createActions };

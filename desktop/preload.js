@@ -12,6 +12,10 @@
 const { ipcRenderer } = require('electron');
 
 const listeners = [];
+// 硬上限：页面若是反复 addEventListener 却没 remove（reload 前没清理、
+// 或者某个按钮每次渲染都挂一遍），这里会一路累积 —— 每帧状态推送都要
+// 多调几十遍，久了就是肉眼可见的卡。超过就丢最旧的。
+const MAX_LISTENERS = 20;
 
 // 主进程推过来的状态（对应旧壳 PostWebMessageAsJson）
 ipcRenderer.on('panel:push', (_e, data) => {
@@ -32,7 +36,13 @@ const webview = {
   },
   // 壳 → 页面（state/toast/busy/update/updateState/updateSource/cfProbe）
   addEventListener(event, cb) {
-    if (event === 'message') listeners.push(cb);
+    if (event !== 'message' || typeof cb !== 'function') return;
+    if (listeners.indexOf(cb) >= 0) return;   // 同一个回调重复注册没有意义
+    if (listeners.length >= MAX_LISTENERS) {
+      console.warn('[preload] message 监听器已达上限 ' + MAX_LISTENERS + '，丢弃最旧的');
+      listeners.shift();
+    }
+    listeners.push(cb);
   },
   removeEventListener(event, cb) {
     if (event === 'message') {

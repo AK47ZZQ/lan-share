@@ -6,17 +6,23 @@
 //   重启服务 / 重新检查状态 / ─ / 退出托盘（服务继续运行）
 // 左键单击托盘 = 打开控制面板（旧壳 MouseClick 左键 ShowPanel）。
 const { Tray, Menu, shell, clipboard, dialog, app, nativeImage } = require('electron');
-const { spawn, execFile } = require('child_process');
 const path = require('path');
 const state = require('./state');
 
 const ICON_PATH = path.join(__dirname, 'tray-icon.png');
 
 function createTray(getWindow, actions) {
-  // actions = { refreshState(force), forceProbe() }
+  // actions = { refreshState(force), forceProbe(), restartServices() }
   const image = nativeImage.createFromPath(ICON_PATH);
   const tray = new Tray(image.isEmpty() ? nativeImage.createEmpty() : image);
   tray.setToolTip('LAN Share');
+
+  // 托盘菜单没有 toast 可用（面板可能压根没显示），需要说话时走系统气泡。
+  // 气泡失败不抛：用户关掉通知是正当设置，不能因此搞崩菜单点击。
+  function balloon(text) {
+    try { tray.displayBalloon({ title: 'LAN Share', content: text }); }
+    catch (e) { console.warn('[tray] 气泡提示失败：' + e.message); }
+  }
 
   // 状态行（disabled）用 id 定位，Probe 一变就地改文字
   const menu = Menu.buildFromTemplate([
@@ -32,14 +38,29 @@ function createTray(getWindow, actions) {
     { type: 'separator' },
     {
       label: '复制局域网地址',
-      click: () => state.loadConfig().then((c) => {
+      click: () => state.loadConfig().then(() => {
         const p = state.cache.lastPayload;
         const url = (p && p.lanUrl) || '';
-        if (url) clipboard.writeText(url);
+        if (url) { clipboard.writeText(url); return; }
+        // 局域网关着、或者服务刚起还没探到地址时这里就是空的，
+        // 以前直接什么都不做，点下去像按钮坏了。
+        balloon('现在没有局域网地址：局域网可能没开，或者服务刚启动还没探到。等两秒再点，或回面板把局域网打开。');
       }),
     },
-    { label: '打开数据文件夹', click: () => state.loadConfig().then((c) => c.dataFolder && shell.openPath(c.dataFolder)) },
-    { label: '打开日志文件夹', click: () => state.loadConfig().then((c) => c.logFolder && shell.openPath(c.logFolder)) },
+    {
+      label: '打开数据文件夹',
+      click: () => state.loadConfig().then((c) => {
+        if (!c.dataFolder) { balloon('注册表里没有数据目录（HKLM\\SOFTWARE\\LANShare 缺 DataFolder）。'); return; }
+        shell.openPath(c.dataFolder).then((err) => { if (err) balloon('打不开数据目录：' + err); });
+      }),
+    },
+    {
+      label: '打开日志文件夹',
+      click: () => state.loadConfig().then((c) => {
+        if (!c.logFolder) { balloon('注册表里没有安装目录，定位不到日志。'); return; }
+        shell.openPath(c.logFolder).then((err) => { if (err) balloon('打不开日志目录：' + err); });
+      }),
+    },
     { type: 'separator' },
     { label: '重启服务', click: () => restartServices(actions) },
     { label: '重新检查状态', click: () => actions.forceProbe() },
@@ -73,32 +94,35 @@ function createTray(getWindow, actions) {
   return { tray, updateProbe };
 }
 
-// 旧壳 RestartServices：确认框 → UAC 起 cmd 重启两个服务 → 10 秒后重新探测。
-// ⚠️ 必须是 createTray 的内部函数：原来放在模块级却引用 actions 参数，
-// 点「重启服务」直接 ReferenceError: actions is not defined。
-function restartServices(actions) {
-  const choice = dialog.showMessageBoxSync({
+// 托盘「重启服务」：确认 → 复用面板那条重启链路 → 结果用气泡回话。
+//
+// 旧实现（照抄 C#）有三个问题，这次一并换掉：
+//   1. dialog.showMessageBoxSync 会冻住整个主进程 —— 面板同时失去响应，
+//      跟 stopAll 那次是同一个坑；
+//   2. 托盘 manifest 本来就是 requireAdministrator，再 powershell -Verb RunAs
+//      等于每次多点一次 UAC；
+//   3. `net stop A & net stop B & net start ...` 不等服务真停（下一条会撞
+//      「正在停止」），`&` 还是无条件串联（失败也往下走），更别说
+//      'lanshare-' 是硬编码的，ServicePrefix 换过就全废。
+// 现在直接走 actions.restartAll：sc stop/start、等真实 STOPPED、等端口监听，
+// 顺序也是 数据库 → API → Caddy。
+async function restartServices(actions) {
+  const res = await dialog.showMessageBox({
     type: 'question',
     buttons: ['重启', '取消'],
     defaultId: 1,
     cancelId: 1,
+    noLink: true,
     title: 'LAN Share',
-    message: '重启 LAN Share 服务？\n\n正在上传/下载的文件会中断，几十秒后恢复。',
+    message: '重启 LAN Share 服务？\r\n\r\n正在上传/下载的文件会中断，几十秒后恢复。',
   });
-  if (choice !== 0) return;
-
-  // 与旧壳同一串命令：先停 caddy 再停 api，然后按反序拉起
-  const cmd = 'net stop lanshare-caddy & net stop lanshare-api & net start lanshare-api & net start lanshare-caddy';
+  if (res.response !== 0) return;
   try {
-    // runas = 触发 UAC（旧壳 Verb="runas"）；用 PowerShell 转一道才有 -Verb RunAs
-    spawn('powershell', [
-      '-NoProfile', '-ExecutionPolicy', 'Bypass',
-      '-Command', `Start-Process -FilePath cmd -ArgumentList '/c ${cmd}' -Verb RunAs -WindowStyle Hidden`,
-    ], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
-    // 10 秒后重新探测（旧壳 Timer 10000ms + _failCount=0）
-    setTimeout(() => actions.forceProbe(), 10000);
+    await actions.restartServices();
   } catch (e) {
-    console.error('restart failed:', e.message);
+    console.error('[tray] 重启失败:', e.message);
+    // 面板没显示的时候 toast 看不见，这里补一句
+    try { require('electron').dialog.showErrorBox('LAN Share', '重启失败：' + e.message); } catch (e2) { /* 忽略 */ }
   }
 }
 
